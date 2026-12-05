@@ -5,6 +5,7 @@
 //  Created by s s on 2025/3/15.
 //
 import SwiftUI
+import UIKit
 import StosSign_API
 import StosSign_Auth
 import StosSign_Common
@@ -107,7 +108,12 @@ class LoginViewModel: ObservableObject {
             logging(text: "Anisette local user ID: \(anisetteData.localUserID)")
             logging(text: "Anisette device ID: \(anisetteData.deviceUniqueIdentifier)")
 
-            let (account, session) = try await AppleAPI.shared.authenticate(appleID: appleAccount, password: password, anisetteData: anisetteData) { [weak self] completionHandler in
+            let (account, session) = try await AppleAPI.shared.authenticate(
+                appleID: appleAccount, password: password, anisetteData: anisetteData,
+                phoneSelectionHandler: { [weak self] numbers in
+                    await self?.chooseTrustedPhone(numbers)
+                }
+            ) { [weak self] completionHandler in
                 guard let self else {
                     logging(text: "ERROR: Self is nil in authentication callback")
                     completionHandler(nil)
@@ -193,6 +199,34 @@ class LoginViewModel: ObservableObject {
             print(error)
             logging(text: "Throwing error to caller")
             throw error
+        }
+    }
+
+    @MainActor
+    private func chooseTrustedPhone(_ numbers: [Authentication.TrustedSMSNumber]) async -> String? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.first(where: { $0.activationState == .foregroundActive })?
+            .windows.first(where: { $0.isKeyWindow })
+        guard var presenter = window?.rootViewController else { return nil }
+        while let presented = presenter.presentedViewController {
+            presenter = presented
+        }
+
+        return await withCheckedContinuation { continuation in
+            let alert = UIAlertController(
+                title: "Select trusted phone number",
+                message: "Choose where Apple should send the SMS verification code.",
+                preferredStyle: .alert
+            )
+            for (index, number) in numbers.enumerated() {
+                alert.addAction(UIAlertAction(title: "\(index + 1). \(number.label)", style: .default) { _ in
+                    continuation.resume(returning: number.id)
+                })
+            }
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+                continuation.resume(returning: nil)
+            })
+            presenter.present(alert, animated: true)
         }
     }
 

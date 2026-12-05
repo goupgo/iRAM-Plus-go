@@ -1,0 +1,32 @@
+name: iRAM Plus Go IPA
+on:
+  push:
+    branches: [go-trusted-sms]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.4"
+      - name: Resolve and patch StosSign
+        run: |
+          xcodebuild -resolvePackageDependencies -project iRAM-Plus.xcodeproj -scheme iRAM-Plus -clonedSourcePackagesDirPath "$RUNNER_TEMP/iram-packages"
+          checkout="$RUNNER_TEMP/iram-packages/checkouts/StosSign"
+          test "$(git -C "$checkout" rev-parse HEAD)" = 01dd7bc4f5084ade9e2ebbc7e338dc2e3f454d77
+          git -C "$checkout" apply "$GITHUB_WORKSPACE/patches/stossign-trusted-sms.patch"
+      - name: Build and package
+        run: |
+          xcodebuild archive -project iRAM-Plus.xcodeproj -scheme iRAM-Plus -sdk iphoneos -arch arm64 -configuration Release -archivePath "$RUNNER_TEMP/iRAM-Plus.xcarchive" -clonedSourcePackagesDirPath "$RUNNER_TEMP/iram-packages" -disableAutomaticPackageResolution -skipPackageUpdates CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          mkdir Payload
+          ditto "$RUNNER_TEMP/iRAM-Plus.xcarchive/Products/Applications/iRAM-Plus.app" "Payload/iRAM-Plus.app"
+          zip -qry iRAM-Plus-Go.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iRAM-Plus-Go
+          path: iRAM-Plus-Go.ipa
+          if-no-files-found: error

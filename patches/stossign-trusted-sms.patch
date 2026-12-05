@@ -1,0 +1,140 @@
+diff --git a/Sources/StosSign_Auth/Auth/AppleAPI+Auth.swift b/Sources/StosSign_Auth/Auth/AppleAPI+Auth.swift
+index b09cd0f..8ca4a38 100755
+--- a/Sources/StosSign_Auth/Auth/AppleAPI+Auth.swift
++++ b/Sources/StosSign_Auth/Auth/AppleAPI+Auth.swift
+@@ -14,8 +14,9 @@ extension AppleAPI {
+         appleID unsanitizedAppleID: String,
+         password: String,
+         anisetteData: AnisetteData,
++        phoneSelectionHandler: (([Authentication.TrustedSMSNumber]) async -> String?)? = nil,
+         verificationHandler: ((@escaping (String?) -> Void) async -> Void)? = nil
+     ) async throws -> (Account, AppleAPISession) {
+-        try await Authentication.authenticate(appleID: unsanitizedAppleID, password: password, anisetteData: anisetteData, verificationHandler: verificationHandler)
++        try await Authentication.authenticate(appleID: unsanitizedAppleID, password: password, anisetteData: anisetteData, phoneSelectionHandler: phoneSelectionHandler, verificationHandler: verificationHandler)
+     }
+ }
+diff --git a/Sources/StosSign_Auth/Authentication.swift b/Sources/StosSign_Auth/Authentication.swift
+index cb2cd93..09e1cb7 100755
+--- a/Sources/StosSign_Auth/Authentication.swift
++++ b/Sources/StosSign_Auth/Authentication.swift
+@@ -24,6 +24,7 @@ public final class Authentication {
+         appleID unsanitizedAppleID: String,
+         password: String,
+         anisetteData: AnisetteData,
++        phoneSelectionHandler: (([TrustedSMSNumber]) async -> String?)? = nil,
+         verificationHandler: ((@escaping (String?) -> Void) async -> Void)? = nil
+     ) async throws -> (Account, AppleAPISession) {
+         let sanitizedAppleID = unsanitizedAppleID.lowercased()
+@@ -143,6 +144,7 @@ public final class Authentication {
+                 appleID: unsanitizedAppleID,
+                 password: password,
+                 anisetteData: anisetteData,
++                phoneSelectionHandler: phoneSelectionHandler,
+                 verificationHandler: verificationHandler
+             )
+             
+@@ -155,6 +157,7 @@ public final class Authentication {
+                 dsid: dsid,
+                 idmsToken: idmsToken,
+                 anisetteData: anisetteData,
++                phoneSelectionHandler: phoneSelectionHandler,
+                 verificationHandler: verificationHandler
+             )
+             
+@@ -162,6 +165,7 @@ public final class Authentication {
+                 appleID: unsanitizedAppleID,
+                 password: password,
+                 anisetteData: anisetteData,
++                phoneSelectionHandler: phoneSelectionHandler,
+                 verificationHandler: verificationHandler
+             )
+             
+@@ -432,12 +436,55 @@ public final class Authentication {
+         }
+     }
+ 
++    public struct TrustedSMSNumber: Sendable {
++        public let id: String
++        public let label: String
++    }
++
++    private static func trustedSMSNumbers(dsid: String, idmsToken: String, anisetteData: AnisetteData) async throws -> [TrustedSMSNumber] {
++        var request = makeTwoFactorCodeRequest(
++            url: URL(string: "https://gsa.apple.com/auth")!,
++            dsid: dsid, idmsToken: idmsToken, anisetteData: anisetteData
++        )
++        request.setValue("application/json", forHTTPHeaderField: "Accept")
++        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        let (data, response) = try await AppleAPI.shared.session.data(for: request)
++        guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status) else {
++            throw URLError(.badServerResponse)
++        }
++        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
++        let fields = json?["trustedPhoneNumbers"] as? [[String: Any]] ?? []
++        return fields.compactMap { field in
++            let id = (field["id"] as? String) ?? (field["id"] as? Int).map { String($0) }
++            guard let id, !id.isEmpty else { return nil }
++            let suffix = (field["lastTwoDigits"] as? String)?.suffix(2) ?? ""
++            return TrustedSMSNumber(id: id, label: suffix.isEmpty ? "Trusted number" : "•••• " + String(suffix))
++        }
++    }
++
+     public static func requestSMSTwoFactorCode(
+         dsid: String,
+         idmsToken: String,
+         anisetteData: AnisetteData,
++        phoneSelectionHandler: (([TrustedSMSNumber]) async -> String?)? = nil,
+         verificationHandler: @escaping (@escaping (String?) -> Void) async -> Void
+     ) async throws {
++        let numbers = try await trustedSMSNumbers(dsid: dsid, idmsToken: idmsToken, anisetteData: anisetteData)
++        guard !numbers.isEmpty else {
++            throw NSError(domain: "SMSVerification", code: 1, userInfo: [
++                NSLocalizedDescriptionKey: "Apple did not return any trusted phone numbers for this session."
++            ])
++        }
++
++        let phoneID: String
++        if numbers.count == 1 {
++            phoneID = numbers[0].id
++        } else {
++            guard let selected = await phoneSelectionHandler?(numbers),
++                  numbers.contains(where: { $0.id == selected }) else { throw CancellationError() }
++            phoneID = selected
++        }
++
+         let requestURL = URL(string: "https://gsa.apple.com/auth/verify/phone/put?mode=sms")!
+         let verifyURL = URL(string: "https://gsa.apple.com/auth/verify/phone/securitycode?referrer=/auth/verify/phone/put")!
+         
+@@ -451,7 +498,7 @@ public final class Authentication {
+         
+         let bodyXML = [
+             "serverInfo": [
+-                "phoneNumber.id": "1"
++                "phoneNumber.id": phoneID
+             ]
+         ] as [String: Any]
+         
+@@ -462,7 +509,13 @@ public final class Authentication {
+         )
+         request.httpBody = bodyData
+         
+-        let (_, _) = try await AppleAPI.shared.session.data(for: request)
++        let (_, sendResponse) = try await AppleAPI.shared.session.data(for: request)
++        guard let status = (sendResponse as? HTTPURLResponse)?.statusCode,
++              (200..<300).contains(status) else {
++            throw NSError(domain: "SMSVerification", code: 2, userInfo: [
++                NSLocalizedDescriptionKey: "Apple did not accept the request to send the SMS code."
++            ])
++        }
+         
+         let verificationCode = try await withCheckedThrowingContinuation { continuation in
+             Task {
+@@ -488,7 +541,7 @@ public final class Authentication {
+             "securityCode.code": code,
+             "serverInfo": [
+                 "mode": "sms",
+-                "phoneNumber.id": "1"
++                "phoneNumber.id": phoneID
+             ]
+         ] as [String: Any]
+         
